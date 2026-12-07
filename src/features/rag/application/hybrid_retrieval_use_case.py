@@ -57,7 +57,11 @@ class HybridRetrievalUseCase:
             "top_k": top_k,
             "jurisdiction_filter": jurisdiction,
             "domain_filter": domain,
-            "retrieval_method": "hybrid_rrf",
+            "retrieval_method": (
+                "lexical_fallback"
+                if not self.retriever.embedding.semantic_search_available
+                else "hybrid_rrf"
+            ),
             "embedding_model": self.retriever.embedding.model_name,
             "llm_generation": False,
             "evidence_strength": assessment["strength"],

@@ -129,14 +129,6 @@ export async function POST(request: Request) {
   // OPENROUTER_API_KEY is read by the Python provider from its own process env.
   // Never pass it as a CLI arg. Never log it.
   const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) {
-    return createErrorResponse(
-      'LLM_UNAVAILABLE',
-      'LLM service is not configured. OPENROUTER_API_KEY is missing.',
-      requestId,
-      503
-    );
-  }
 
   const args = [
     scriptPath,
@@ -152,14 +144,15 @@ export async function POST(request: Request) {
   try {
     const { stdout } = await execFileAsync(pythonPath, args, {
       cwd: baseDir,
-      timeout: 90000,  // 90s — LLM calls can be slow
+      timeout: 9000,
       env: {
         ...process.env,
         PYTHONIOENCODING: 'utf-8',
-        OPENROUTER_API_KEY: apiKey,
+        OPENROUTER_API_KEY: apiKey || '',
+        RAG_SEMANTIC_DISABLED: 'true',
         LLM_MODEL: process.env.LLM_MODEL || 'mistralai/mistral-small-24b-instruct-2501',
-        LLM_FALLBACK_MODELS: process.env.LLM_FALLBACK_MODELS || 'meta-llama/llama-3.3-70b-instruct,nvidia/nemotron-3-super-120b-a12b',
-        LLM_TIMEOUT_SECONDS: process.env.LLM_TIMEOUT_SECONDS || '15',
+        LLM_FALLBACK_MODELS: '',
+        LLM_TIMEOUT_SECONDS: '2',
       },
     });
 
@@ -170,9 +163,25 @@ export async function POST(request: Request) {
     const pythonResult = JSON.parse(stdout);
 
     if (pythonResult.error && !pythonResult.answer && !pythonResult.abstained) {
-      // Provider-level error from Python
-      const errMsg = pythonResult.error_message || 'LLM provider error.';
-      return createErrorResponse('LLM_UNAVAILABLE', errMsg, requestId, 503);
+      const reason = 'Grounded AI synthesis is unavailable. No legal answer was generated; review the retrieved sources and retry.';
+      return NextResponse.json({
+        request_id: requestId,
+        query,
+        answer: null,
+        abstained: true,
+        abstention_reason: reason,
+        evidence_strength: pythonResult.evidence_strength || 'insufficient',
+        requires_human_review: true,
+        citations: [],
+        evidence: pythonResult.evidence || { selected: [], count: 0 },
+        evidence_assessment: {
+          ...(pythonResult.evidence_assessment || {}),
+          strength: pythonResult.evidence_strength || 'insufficient',
+          abstention_recommended: true,
+          requires_human_review: true,
+          reasons: [reason],
+        },
+      } satisfies ChatApiResponse);
     }
 
     const responsePayload: ChatApiResponse = {
@@ -191,20 +200,32 @@ export async function POST(request: Request) {
         requires_human_review: Boolean(pythonResult.requires_human_review),
         reasons: [],
       },
-      ...(pythonResult.error === 'llm_provider_error' && {
-        error: 'llm_provider_error',
-        error_message: pythonResult.error_message,
-      }),
     };
 
     return NextResponse.json(responsePayload, { status: 200 });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    return createErrorResponse(
-      'LLM_UNAVAILABLE',
-      `Grounded answer service failed: ${message}`,
-      requestId,
-      503
-    );
+    const errObj = err as { code?: string; killed?: boolean; signal?: string };
+    console.error(`[GroundedAnswerAPI] Subprocess error [code=${errObj.code || 'UNKNOWN'}, killed=${Boolean(errObj.killed)}, signal=${errObj.signal || 'NONE'}]`);
+    const reason = errObj.killed || errObj.code === 'ETIMEDOUT'
+      ? 'The answer exceeded its 9-second processing limit. No legal answer was generated; please retry or request human review.'
+      : 'The answer service could not complete. No legal answer was generated; please retry or request human review.';
+    const response: ChatApiResponse = {
+      request_id: requestId,
+      query,
+      answer: null,
+      abstained: true,
+      abstention_reason: reason,
+      evidence_strength: 'insufficient',
+      requires_human_review: true,
+      citations: [],
+      evidence: { selected: [], count: 0 },
+      evidence_assessment: {
+        strength: 'insufficient',
+        abstention_recommended: true,
+        requires_human_review: true,
+        reasons: [reason],
+      },
+    };
+    return NextResponse.json(response, { status: 200 });
   }
 }

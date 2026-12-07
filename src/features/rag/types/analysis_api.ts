@@ -125,6 +125,7 @@ export interface AnalysisApiResponse {
   citations: string[];
   evidence: EvidenceSection;
   evidence_assessment: EvidenceAssessment;
+  retrieval_method?: 'hybrid_rrf' | 'lexical_fallback';
   createdAt: string;
   error?: 'llm_provider_error';
   error_message?: string;

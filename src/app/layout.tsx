@@ -23,7 +23,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark scroll-smooth">
+    <html lang="en" className="dark scroll-smooth" data-scroll-behavior="smooth">
       <body className="antialiased bg-black text-[#F4F8F5] min-h-screen flex flex-col font-sans selection:bg-[#059669]/30 selection:text-[#34D399] relative overflow-x-hidden">
         <LanguageProvider>
           {/* Particles Background Layer with Black Base */}

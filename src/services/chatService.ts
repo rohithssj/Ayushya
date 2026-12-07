@@ -9,6 +9,7 @@ export interface LegalSource {
   title: string;
   act: string;
   section: string;
+  excerpt?: string;
   url?: string;
   jurisdiction: string;
   authority?: string;
@@ -43,6 +44,17 @@ export interface ChatResponse {
   disclaimer: string;
   requiresHumanAssistance: boolean;
   abstained?: boolean;
+}
+
+function createUnavailableChatResponse(reason: string): ChatResponse {
+  return {
+    answer: `${reason} No legal conclusion was generated. Please retry or request human review.`,
+    sources: [],
+    confidence: "Low",
+    disclaimer: "No source-verified answer was available for this response.",
+    requiresHumanAssistance: true,
+    abstained: true,
+  };
 }
 
 /**
@@ -121,9 +133,12 @@ export async function sendChatMessage(request: ChatRequest): Promise<ChatRespons
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(9500),
     });
-  } catch (netErr) {
-    throw new Error("Unable to reach AYUSHYA legal intelligence service. Please check your connection.");
+  } catch {
+    return createUnavailableChatResponse(
+      "AYUSHYA could not complete a source-verified answer within 9.5 seconds.",
+    );
   }
 
   if (!res.ok) {
@@ -136,15 +151,20 @@ export async function sendChatMessage(request: ChatRequest): Promise<ChatRespons
     } catch {
       // Ignore JSON parse error on non-JSON response
     }
+    if (res.status >= 500) {
+      return createUnavailableChatResponse("AYUSHYA's answer service could not complete the request.");
+    }
     throw new Error(errorDetail);
   }
 
   const data: ChatApiResponse = await res.json();
 
   // Extract selected citations
-  const selectedCitations = (data.evidence?.selected || []).map((ev) =>
-    mapCitationToLegalSource(ev.citation)
-  );
+  const selectedEvidence = data.evidence?.selected || [];
+  const selectedCitations = selectedEvidence.map((ev) => ({
+    ...mapCitationToLegalSource(ev.citation),
+    excerpt: ev.text,
+  }));
 
   const confidence = mapEvidenceStrengthToConfidence(data.evidence_strength || "insufficient");
 
@@ -155,7 +175,9 @@ export async function sendChatMessage(request: ChatRequest): Promise<ChatRespons
       "AYUSHYA could not find sufficient authoritative evidence for this question in the ingested statutory corpus.";
 
     return {
-      answer: `${abstentionText}\n\n⚠️ Note: A human or qualified legal/regulatory review is recommended for this inquiry.`,
+      answer: selectedEvidence.length > 0
+        ? "AYUSHYA could not safely generate a legal conclusion. Retrieved source excerpts are shown below for review."
+        : `${abstentionText}\n\n⚠️ Note: A human or qualified legal/regulatory review is recommended for this inquiry.`,
       sources: selectedCitations,
       confidence: "Low",
       disclaimer: "⚠️ Abstention notice: Informational guidance based on available evidence, not legal advice.",

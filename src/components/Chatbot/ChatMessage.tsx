@@ -77,6 +77,13 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ message }) => {
                     <div>
                       <p className="font-semibold text-[#F4F8F5] text-xs font-sans group-hover:text-[#F3E5AB] transition-colors">{source.title}</p>
                       <p className="text-[11px] text-[#D4AF37] font-mono">{source.section}</p>
+                      {source.excerpt && (
+                        <p className="mt-2 max-w-xl text-[11px] leading-relaxed text-[#A3B3A9] whitespace-pre-wrap">
+                          {source.excerpt.length > 450
+                            ? `${source.excerpt.slice(0, 450)}…`
+                            : source.excerpt}
+                        </p>
+                      )}
                     </div>
                   </div>
                   {source.url && (

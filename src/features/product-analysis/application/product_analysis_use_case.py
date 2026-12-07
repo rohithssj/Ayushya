@@ -28,7 +28,7 @@ Architecture rules:
 from __future__ import annotations
 
 import uuid
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from src.features.rag.application.hybrid_retrieval_use_case import HybridRetrievalUseCase
 from src.features.rag.application.evidence_selection_use_case import EvidenceSelectionUseCase
@@ -36,6 +36,8 @@ from src.features.rag.domain.evidence_evaluator import EvidenceEvaluator
 from src.features.rag.infrastructure.openrouter_provider import (
     OpenRouterProvider,
     LLMProviderError,
+    LLMAuthError,
+    LLMConfigError,
 )
 from src.features.product_analysis.domain.product_request import ProductAnalysisRequest
 from src.features.product_analysis.domain.domain_router import DomainRouter
@@ -63,6 +65,82 @@ from concurrent.futures import ThreadPoolExecutor
 _LLM_EVIDENCE_CAP = 10
 # Max tokens for the product analysis LLM call (per approved plan Q1)
 _PRODUCT_ANALYSIS_MAX_TOKENS = 1500
+
+
+def _build_source_excerpt_summary(
+    evidence: List[Dict[str, Any]],
+) -> tuple[Optional[str], List[str]]:
+    excerpts: List[str] = []
+    citations: List[str] = []
+
+    for item in evidence[:3]:
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+
+        citation = item.get("citation") or {}
+        citation_id = citation.get("citation_id")
+        title = citation.get("title") or "Retrieved source"
+        section = citation.get("section")
+        reference = f"{title} — {section}" if section else title
+        excerpt = text[:450].rstrip()
+        if len(text) > 450:
+            excerpt += "…"
+        citation_ref = f" [{citation_id}]" if citation_id else ""
+        excerpts.append(f"{reference}{citation_ref}\n“{excerpt}”")
+        if citation_id:
+            citations.append(citation_id)
+
+    if not excerpts:
+        return None, []
+
+    summary = (
+        "OpenRouter synthesis did not complete. Product classification and "
+        "legal applicability were not determined. These are excerpts copied "
+        "from the retrieved sources, not a legal conclusion:\n\n"
+        + "\n\n".join(excerpts)
+    )
+    return summary, citations
+
+
+def _build_product_source_fallback(
+    analysis_id: str,
+    request: ProductAnalysisRequest,
+    evidence: List[Dict[str, Any]],
+    evidence_strength: str,
+    evidence_assessment: Dict[str, Any],
+    domains_queried: List[str],
+    query_count: int,
+    retrieval_method: str,
+    language: str,
+    reason: str,
+) -> Dict[str, Any]:
+    source_summary, source_citations = _build_source_excerpt_summary(evidence)
+    fallback_assessment = {
+        **evidence_assessment,
+        "abstention_recommended": True,
+        "requires_human_review": True,
+        "reasons": [*evidence_assessment.get("reasons", []), reason],
+    }
+
+    return {
+        "analysis_id": analysis_id,
+        "product_name": request.product_name,
+        "jurisdiction": request.jurisdiction,
+        "user_selected_classification": request.user_selected_classification,
+        "abstained": True,
+        "abstention_reason": reason,
+        "grounded_summary": source_summary,
+        "evidence_strength": evidence_strength,
+        "requires_human_review": True,
+        "citations": source_citations,
+        "evidence": {"selected": evidence, "count": len(evidence)},
+        "evidence_assessment": fallback_assessment,
+        "domains_queried": domains_queried,
+        "query_count": query_count,
+        "retrieval_method": retrieval_method,
+        "language": language,
+    }
 
 
 class ProductAnalysisUseCase:
@@ -106,9 +184,13 @@ class ProductAnalysisUseCase:
         request: ProductAnalysisRequest,
         analysis_id: Optional[str] = None,
         target_language: Optional[str] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """
         Run the full product analysis pipeline.
+
+        When supplied, progress_callback receives a source-only fallback before
+        OpenRouter synthesis begins.
 
         Returns a dict compatible with the extended AnalysisApiResponse.
         """
@@ -154,6 +236,7 @@ class ProductAnalysisUseCase:
         all_raw_results: List[Dict[str, Any]] = []
         # Map: chunk_id → dimension label (for diversity tracking)
         chunk_dimension_map: Dict[str, str] = {}
+        retrieval_method = "hybrid_rrf"
 
         def _execute_single_query(tq):
             return tq, retrieval_uc.execute(
@@ -166,6 +249,12 @@ class ProductAnalysisUseCase:
         if targeted_queries:
             with ThreadPoolExecutor(max_workers=min(len(targeted_queries), 6)) as executor:
                 tq_outputs = list(executor.map(_execute_single_query, targeted_queries))
+
+            if any(
+                output.get("retrieval_method") == "lexical_fallback"
+                for _, output in tq_outputs
+            ):
+                retrieval_method = "lexical_fallback"
 
             for tq, retrieval_output in tq_outputs:
                 for result in retrieval_output.get("results", []):
@@ -192,6 +281,17 @@ class ProductAnalysisUseCase:
             jurisdiction=request.jurisdiction,
             domain=None,  # No domain filter at combined evaluation stage
         )
+        if (
+            retrieval_method == "lexical_fallback"
+            and not any(
+                "Semantic search was unavailable" in reason
+                for reason in combined_assessment.get("reasons", [])
+            )
+        ):
+            combined_assessment.setdefault("reasons", []).insert(
+                0,
+                "Semantic search was unavailable; evidence strength is based on lexical matching and citation metadata.",
+            )
 
         strength = combined_assessment.get("strength", "insufficient")
         abstain = bool(combined_assessment.get("abstention_recommended", True))
@@ -219,6 +319,7 @@ class ProductAnalysisUseCase:
             )
             res_dict = abstention.to_dict()
             res_dict["language"] = user_lang
+            res_dict["retrieval_method"] = retrieval_method
             return res_dict
 
 
@@ -247,7 +348,9 @@ class ProductAnalysisUseCase:
                 domains_queried=domains_queried,
                 query_count=len(targeted_queries),
             )
-            return abstention.to_dict()
+            res_dict = abstention.to_dict()
+            res_dict["retrieval_method"] = retrieval_method
+            return res_dict
 
         # ── Step 8: Select LLM-bound evidence (capped at 10, diverse) ────
         llm_evidence = self._select_llm_evidence(
@@ -269,6 +372,25 @@ class ProductAnalysisUseCase:
             request, evidence_block, domains_queried
         )
 
+        source_fallback_reason = (
+            "AI synthesis did not complete. Retrieved legal sources are shown "
+            "for review; no product classification or legal conclusion was generated."
+        )
+        source_fallback = _build_product_source_fallback(
+            analysis_id=analysis_id,
+            request=request,
+            evidence=all_selected_evidence,
+            evidence_strength=strength,
+            evidence_assessment=combined_assessment,
+            domains_queried=domains_queried,
+            query_count=len(targeted_queries),
+            retrieval_method=retrieval_method,
+            language=user_lang,
+            reason=source_fallback_reason,
+        )
+        if progress_callback is not None:
+            progress_callback(source_fallback)
+
         # ── Step 10: ONE LLM call ─────────────────────────────────────────
         requires_human_review = bool(combined_assessment.get("requires_human_review", True))
         try:
@@ -277,27 +399,39 @@ class ProductAnalysisUseCase:
                 user_prompt=user_prompt,
                 max_tokens=_PRODUCT_ANALYSIS_MAX_TOKENS,
                 response_format={"type": "json_object"},
-                timeout_seconds=25,
+                timeout_seconds=2,
             )
         except LLMProviderError as e:
-            return {
-                "analysis_id": analysis_id,
-                "product_name": request.product_name,
-                "jurisdiction": request.jurisdiction,
-                "user_selected_classification": request.user_selected_classification,
-                "abstained": False,
-                "abstention_reason": None,
-                "grounded_summary": None,
-                "evidence_strength": "moderate" if strength == "strong" else strength,
-                "requires_human_review": True,
-                "citations": [],
-                "evidence": full_selection_output.get("evidence", {"selected": [], "count": 0}),
-                "evidence_assessment": combined_assessment,
-                "domains_queried": domains_queried,
-                "query_count": len(targeted_queries),
-                "error": "llm_provider_error",
-                "error_message": str(e),
-            }
+            if isinstance(e, LLMAuthError):
+                abstention_reason = (
+                    "The language-model provider rejected its configured credentials. "
+                    "No legal conclusions were generated. Review the retrieved sources "
+                    "below and verify OPENROUTER_API_KEY before retrying."
+                )
+            elif isinstance(e, LLMConfigError):
+                abstention_reason = (
+                    "Grounded AI synthesis is not configured. No legal conclusions "
+                    "were generated. Review the retrieved sources below and configure "
+                    "OPENROUTER_API_KEY before retrying."
+                )
+            else:
+                abstention_reason = (
+                    "Grounded AI synthesis is currently unavailable. No legal "
+                    "conclusions were generated. Review the retrieved sources below "
+                    "and try again later."
+                )
+            return _build_product_source_fallback(
+                analysis_id=analysis_id,
+                request=request,
+                evidence=all_selected_evidence,
+                evidence_strength=strength,
+                evidence_assessment=combined_assessment,
+                domains_queried=domains_queried,
+                query_count=len(targeted_queries),
+                retrieval_method=retrieval_method,
+                language=user_lang,
+                reason=abstention_reason,
+            )
 
         # ── Step 11: Parse and validate structured JSON response ──────────
         parsed = parse_structured_analysis_response(raw_answer, valid_citation_ids)
@@ -357,7 +491,9 @@ class ProductAnalysisUseCase:
             domains_queried=domains_queried,
             query_count=len(targeted_queries),
         )
-        return result.to_dict()
+        result_dict = result.to_dict()
+        result_dict["retrieval_method"] = retrieval_method
+        return result_dict
 
     # ── Domain model builders ──────────────────────────────────────────────
 

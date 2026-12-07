@@ -113,7 +113,7 @@ export interface RetrievalApiResponse {
   query: string;
   jurisdiction: Jurisdiction;
   domain: string | null;
-  retrieval_method: 'hybrid_rrf';
+  retrieval_method: 'hybrid_rrf' | 'lexical_fallback';
   top_k: number;
   result_count: number;
   evidence_strength: EvidenceStrength;

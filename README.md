@@ -35,6 +35,7 @@ AYUSHYA addresses these challenges by providing a source-grounded, multi-agent A
 - **AI Legal Assistant**: Conversational interface anchored strictly to retrieved evidence.
 - **Multilingual Support**: Supports queries and explanations in English, Hindi, and Telugu with native script output and Romanized Telugu transliteration.
 - **Hybrid RAG Engine**: Combines keyword matching and semantic vector search with Reciprocal Rank Fusion (RRF).
+- **Semantic Runtime Fallback**: If the local embedding runtime is unavailable, analysis continues with lexical retrieval only and labels that mode in the result; evidence strength still comes from retrieved-match quality and citation metadata.
 - **Source-Cited Answers**: Every substantive assertion includes validated citation IDs traceable to official gazette chunks.
 - **Evidence Evaluation & Safe Abstention**: Evaluates chunk quality and automatically abstains with clear reasoning when corpus evidence is weak or missing.
 - **Jurisdiction-Aware Filtering**: Explicitly separates Indian law (`India`) from international frameworks (`International` - TRIPS, CBD, Nagoya Protocol, PCT, WIPO GRATK).
@@ -170,13 +171,14 @@ The AYUSHYA RAG knowledge base contains **approximately 9,206 structured legal c
    ```bash
    cp .env.example .env.local
    ```
-   *Edit `.env.local` to insert your `OPENROUTER_API_KEY` and optional `SARVAM_API_KEY`.*
+   *Edit `.env.local` to insert a valid `OPENROUTER_API_KEY` for AI synthesis and an optional `SARVAM_API_KEY`. If synthesis is unavailable, product analysis and chat can still show retrieved source excerpts, but will not generate legal conclusions.*
 
 5. Run Development Server:
    ```bash
    npm run dev
    ```
    Open `http://localhost:3000` in your browser.
+   Interactive requests limit model synthesis to two seconds. Product analysis hands a source-backed fallback to the API before OpenRouter synthesis begins; if synthesis fails or times out, AYUSHYA displays exact cited source excerpts as excerpts—not as legal conclusions. If retrieval itself fails or finds no relevant evidence, it abstains rather than displaying fabricated answers. Fast Refresh messages are Next.js development-mode logs and do not appear when running a production build.
 
 ---
 
@@ -184,7 +186,7 @@ The AYUSHYA RAG knowledge base contains **approximately 9,206 structured legal c
 
 | Variable Name | Environment | Description | Required / Optional |
 |---|---|---|---|
-| `OPENROUTER_API_KEY` | Server-side only | API key for OpenRouter LLM inference | **Required** |
+| `OPENROUTER_API_KEY` | Server-side only | Valid key for grounded OpenRouter synthesis; without it, analysis/chat may show retrieved source excerpts but do not generate conclusions | Required for AI synthesis |
 | `SARVAM_API_KEY` | Server-side only | API key for Sarvam AI Indian language translation | Optional (enables Hindi/Telugu UI localizer) |
 | `LLM_MODEL` | Server-side only | Primary OpenRouter model string | Optional (Default: `mistralai/mistral-small-24b-instruct-2501`) |
 | `LLM_FALLBACK_MODELS` | Server-side only | Comma-separated fallback models | Optional (Default: `meta-llama/llama-3.3-70b-instruct,nvidia/nemotron-3-super-120b-a12b`) |

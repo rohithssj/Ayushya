@@ -4,7 +4,8 @@ Product Analysis — CLI bridge for the /api/analysis route.
 Called by the Next.js /api/analysis route via execFile.
 Reads the full product payload as a JSON string from --payload argument.
 Reads OPENROUTER_API_KEY and LLM_MODEL from the process environment.
-Prints the structured analysis result as JSON to stdout.
+Prints the structured analysis result as JSON to stdout. The API can enable
+PRODUCT_PROGRESS_EVENTS to receive a source-backed fallback before synthesis.
 Never logs API keys, full product formulations, or raw provider errors to stdout.
 
 This script is SEPARATE from grounded_answer_api.py, which remains unchanged
@@ -87,11 +88,27 @@ def main() -> None:
     # ── Execute analysis ──────────────────────────────────────────────────
     try:
         use_case = ProductAnalysisUseCase(base_dir)
+        emit_progress = os.environ.get("PRODUCT_PROGRESS_EVENTS") == "true"
+
+        def report_evidence_fallback(result: dict) -> None:
+            print(
+                json.dumps(
+                    {"event": "evidence_fallback", "result": result},
+                    ensure_ascii=True,
+                ),
+                flush=True,
+            )
+
         result = use_case.execute(
             request=request,
             analysis_id=args.analysis_id,
+            progress_callback=report_evidence_fallback if emit_progress else None,
         )
-        print(json.dumps(result, ensure_ascii=True))
+        if emit_progress:
+            output = {"event": "result", "result": result}
+        else:
+            output = result
+        print(json.dumps(output, ensure_ascii=True))
     except Exception as e:
         # Application-level error — never expose internal stack traces to stdout
         error_res = {

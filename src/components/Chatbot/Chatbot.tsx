@@ -4,8 +4,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { ChatMessage } from "./ChatMessage";
 import { ChatInput } from "./ChatInput";
 import { sendChatMessage, ChatMessageData } from "@/services/chatService";
-import { Bot, X, Sparkles, RefreshCw, Globe, AlertCircle, HelpCircle, ArrowRight } from "lucide-react";
-import Link from "next/link";
+import { Bot, X, Sparkles, RefreshCw, Globe, ArrowRight } from "lucide-react";
 import { useLanguage } from "@/i18n/LanguageContext";
 
 export interface ChatbotProps {
@@ -26,7 +25,6 @@ export const Chatbot: React.FC<ChatbotProps> = ({
   const { language, t } = useLanguage();
   const [messages, setMessages] = useState<ChatMessageData[]>([]);
   const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const SUGGESTED_QUESTIONS = [
@@ -47,7 +45,6 @@ export const Chatbot: React.FC<ChatbotProps> = ({
   }, [messages, isLoading]);
 
   const handleSendMessage = async (text: string) => {
-    setErrorMessage(null);
     const userMsg: ChatMessageData = {
       id: Date.now().toString(),
       sender: "user",
@@ -80,10 +77,23 @@ export const Chatbot: React.FC<ChatbotProps> = ({
       };
 
       setMessages((prev) => [...prev, aiMsg]);
-    } catch (err) {
-      setErrorMessage(
-        t("chat.errorMessage", "AYUSHYA couldn't retrieve sufficient evidence for this question. Please try again or request human assistance.")
-      );
+    } catch {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: (Date.now() + 1).toString(),
+          sender: "ayushya",
+          text: t(
+            "chat.errorMessage",
+            "AYUSHYA could not complete a source-verified answer. No legal conclusion was generated; please retry or request human assistance.",
+          ),
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          sources: [],
+          confidence: "Low",
+          disclaimer: "No source-verified answer was available for this response.",
+          requiresHumanAssistance: true,
+        },
+      ]);
     } finally {
       setIsLoading(false);
     }
@@ -91,7 +101,6 @@ export const Chatbot: React.FC<ChatbotProps> = ({
 
   const handleClearHistory = () => {
     setMessages([]);
-    setErrorMessage(null);
   };
 
   const isFullPage = mode === "fullPage";
@@ -206,26 +215,6 @@ export const Chatbot: React.FC<ChatbotProps> = ({
               <div className="h-1.5 bg-[#0D1611] rounded-full overflow-hidden border border-[#D4AF37]/10">
                 <div className="bg-gradient-to-r from-[#087F5B] to-[#D4AF37] h-full rounded-full w-full animate-pulse" />
               </div>
-            </div>
-          </div>
-        )}
-
-        {/* Error State Display */}
-        {errorMessage && (
-          <div className="p-4 rounded-2xl bg-[#050806] border border-[#EF4444]/40 text-xs text-[#F87171] space-y-2.5 shadow-md">
-            <div className="flex items-center gap-2 font-bold">
-              <AlertCircle className="w-4 h-4 text-[#EF4444]" />
-              <span>{t("chat.errorNotice", "Retrieval Notice")}</span>
-            </div>
-            <p className="text-[#A3B3A9] leading-relaxed">{errorMessage}</p>
-            <div className="flex items-center gap-2 pt-1">
-              <Link
-                href="/help"
-                className="btn-primary-glow inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white font-bold transition-colors"
-              >
-                <HelpCircle className="w-3.5 h-3.5 text-[#F3E5AB]" />
-                <span>{t("chat.requestAdvisory", "Request Human Advisory")}</span>
-              </Link>
             </div>
           </div>
         )}

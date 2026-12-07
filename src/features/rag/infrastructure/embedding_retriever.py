@@ -1,3 +1,6 @@
+import logging
+import os
+from threading import Lock
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -8,6 +11,12 @@ from src.features.rag.infrastructure.embedding_store import EmbeddingStore
 
 
 _MODEL_CACHE: Dict[str, Any] = {}
+_MODEL_CACHE_LOCK = Lock()
+logger = logging.getLogger(__name__)
+
+
+class SemanticSearchUnavailableError(RuntimeError):
+    """Raised when the local semantic model runtime cannot be loaded."""
 
 
 class EmbeddingRetriever:
@@ -15,8 +24,19 @@ class EmbeddingRetriever:
 
     def __init__(self, store_dir: str):
         self.store = EmbeddingStore(store_dir)
-        self.vectors, self.chunks, self.model_name = self.store.load()
         self._model = None
+        if os.environ.get("RAG_SEMANTIC_DISABLED", "").lower() == "true":
+            self.vectors = np.empty((0, 0), dtype=np.float32)
+            self.chunks = []
+            self.model_name = "disabled"
+            self._model_unavailable = True
+        else:
+            self.vectors, self.chunks, self.model_name = self.store.load()
+            self._model_unavailable = False
+
+    @property
+    def semantic_search_available(self) -> bool:
+        return not self._model_unavailable
 
     def search(
         self,
@@ -29,6 +49,11 @@ class EmbeddingRetriever:
             raise ValueError("Query must contain at least one non-whitespace character")
         if top_k < 1:
             raise ValueError("top_k must be at least 1")
+        if os.environ.get("RAG_SEMANTIC_DISABLED", "").lower() == "true":
+            self._model_unavailable = True
+            raise SemanticSearchUnavailableError(
+                "Semantic retrieval is disabled for this request."
+            )
 
         candidates = [
             (index, chunk)
@@ -52,25 +77,33 @@ class EmbeddingRetriever:
         ]
 
     def _encode_query(self, query: str) -> np.ndarray:
-        if self.model_name in _MODEL_CACHE:
-            self._model = _MODEL_CACHE[self.model_name]
+        if self._model_unavailable:
+            raise SemanticSearchUnavailableError(
+                "The local semantic embedding runtime is unavailable."
+            )
 
-        if self._model is None:
-            try:
-                from sentence_transformers import SentenceTransformer
-            except ImportError as error:
-                raise RuntimeError(
-                    "sentence-transformers is required; install it before searching embeddings"
-                ) from error
+        with _MODEL_CACHE_LOCK:
+            if self.model_name in _MODEL_CACHE:
+                self._model = _MODEL_CACHE[self.model_name]
 
-            try:
-                # Try loading from local HuggingFace cache first to avoid remote Hub timeouts
-                self._model = SentenceTransformer(self.model_name, local_files_only=True)
-            except Exception:
-                # Fall back to remote lookup/download if model weights are not cached locally yet
-                self._model = SentenceTransformer(self.model_name, local_files_only=False)
+            if self._model is None:
+                try:
+                    from sentence_transformers import SentenceTransformer
+                    self._model = SentenceTransformer(
+                        self.model_name,
+                        local_files_only=True,
+                    )
+                except Exception as error:
+                    self._model_unavailable = True
+                    logger.warning(
+                        "Local embedding model unavailable; using lexical retrieval (%s).",
+                        type(error).__name__,
+                    )
+                    raise SemanticSearchUnavailableError(
+                        "The local semantic embedding runtime is unavailable."
+                    ) from error
 
-            _MODEL_CACHE[self.model_name] = self._model
+                _MODEL_CACHE[self.model_name] = self._model
 
         vector = self._model.encode(
             [query],

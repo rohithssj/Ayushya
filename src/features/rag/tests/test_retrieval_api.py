@@ -55,7 +55,14 @@ class TestRetrievalApi(unittest.TestCase):
         self.assertEqual(data["query"], "patentability of herbal formulation")
         self.assertEqual(data["jurisdiction_filter"], "India")
         self.assertEqual(data["domain_filter"], "patents")
-        self.assertEqual(data["retrieval_method"], "hybrid_rrf")
+        self.assertIn(data["retrieval_method"], ("hybrid_rrf", "lexical_fallback"))
+        if data["retrieval_method"] == "lexical_fallback":
+            self.assertTrue(
+                any(
+                    "Semantic search was unavailable" in reason
+                    for reason in data["evidence_assessment"]["reasons"]
+                )
+            )
         self.assertEqual(data["top_k"], 3)
         self.assertIn("results", data)
         self.assertGreater(len(data["results"]), 0)

@@ -92,11 +92,15 @@ def _citation_id_for(chunk_id: str) -> str:
 
 def _selection_reason(item: Dict[str, Any], rank: int) -> str:
     """Build a deterministic, non-fabricated selection reason from metadata."""
-    parts: List[str] = [f"Hybrid rank {rank}"]
+    retrieval_method = item.get("retrieval_method")
+    rank_label = "Lexical fallback rank" if retrieval_method == "lexical_fallback" else "Hybrid rank"
+    parts: List[str] = [f"{rank_label} {rank}"]
 
     lex = item.get("lexical_rank", 999)
     sem = item.get("semantic_rank", 999)
-    if lex <= 20 and sem <= 20:
+    if retrieval_method == "lexical_fallback" and lex <= 20:
+        parts.append("lexical match")
+    elif lex <= 20 and sem <= 20:
         parts.append("dual lexical+semantic match")
     elif lex <= 20:
         parts.append("strong lexical match")

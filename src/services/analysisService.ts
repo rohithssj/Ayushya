@@ -8,6 +8,54 @@ import type { Jurisdiction } from "@/features/rag/types/retrieval_api";
 
 const STORAGE_PREFIX = "ayushya_analysis_";
 
+function saveAnalysis(data: AnalysisApiResponse): AnalysisApiResponse {
+  if (typeof window !== "undefined" && window.sessionStorage) {
+    try {
+      window.sessionStorage.setItem(`${STORAGE_PREFIX}${data.id}`, JSON.stringify(data));
+      window.sessionStorage.setItem(`${STORAGE_PREFIX}latest`, JSON.stringify(data));
+    } catch (e) {
+      console.warn("Could not save analysis to sessionStorage:", e);
+    }
+  }
+  return data;
+}
+
+function createUnavailableAnalysis(payload: AnalysisApiRequest, reason: string): AnalysisApiResponse {
+  const id = `analysis-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const category = payload.category || payload.proposed_classification || "no_preference";
+  const form = payload.form || "Tablet";
+  const evidenceReason = "No legal conclusions were generated.";
+
+  return saveAnalysis({
+    id,
+    productName: payload.productName,
+    category,
+    form,
+    description: payload.description || payload.intended_use || "",
+    ingredients: payload.ingredients,
+    jurisdiction: payload.jurisdiction,
+    query: `Product formulation analysis for "${payload.productName}" (${category}, ${form}) in ${payload.jurisdiction} jurisdiction.`,
+    answer: null,
+    abstained: true,
+    abstention_reason: `${reason} ${evidenceReason} Please retry or request human review.`,
+    evidence_strength: "insufficient",
+    requires_human_review: true,
+    citations: [],
+    evidence: { selected: [], count: 0 },
+    evidence_assessment: {
+      strength: "insufficient",
+      abstention_recommended: true,
+      requires_human_review: true,
+      reasons: [reason, evidenceReason],
+    },
+    createdAt: new Date().toISOString(),
+    grounded_summary: null,
+    analysis_id: id,
+    domains_queried: [],
+    query_count: 0,
+  });
+}
+
 export async function submitProductAnalysis(
   payload: AnalysisApiRequest
 ): Promise<AnalysisApiResponse> {
@@ -19,9 +67,13 @@ export async function submitProductAnalysis(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(9500),
     });
-  } catch (err) {
-    throw new Error("Unable to connect to the AYUSHYA analysis service. Please check your network.");
+  } catch {
+    return createUnavailableAnalysis(
+      payload,
+      "The analysis service did not respond within 9.5 seconds.",
+    );
   }
 
   if (!res.ok) {
@@ -34,23 +86,14 @@ export async function submitProductAnalysis(
     } catch {
       // Ignore JSON error
     }
+    if (res.status >= 500) {
+      return createUnavailableAnalysis(payload, "The analysis service could not complete the request.");
+    }
     throw new Error(errorMsg);
   }
 
   const data: AnalysisApiResponse = await res.json();
-
-  // Safely persist to sessionStorage for results dashboard
-  if (typeof window !== "undefined" && window.sessionStorage) {
-    try {
-      window.sessionStorage.setItem(`${STORAGE_PREFIX}${data.id}`, JSON.stringify(data));
-      // Also set as latest analysis
-      window.sessionStorage.setItem(`${STORAGE_PREFIX}latest`, JSON.stringify(data));
-    } catch (e) {
-      console.warn("Could not save analysis to sessionStorage:", e);
-    }
-  }
-
-  return data;
+  return saveAnalysis(data);
 }
 
 export function getStoredAnalysis(id: string): AnalysisApiResponse | null {

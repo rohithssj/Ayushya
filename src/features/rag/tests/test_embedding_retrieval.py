@@ -1,10 +1,14 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from src.features.rag.infrastructure.embedding_retriever import EmbeddingRetriever
+from src.features.rag.infrastructure.embedding_retriever import (
+    EmbeddingRetriever,
+    SemanticSearchUnavailableError,
+)
 from src.features.rag.infrastructure.embedding_store import EmbeddingStore
 
 
@@ -70,6 +74,27 @@ class EmbeddingRetrievalTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             retriever.search("   ")
+
+    def test_marks_semantic_search_unavailable_when_runtime_load_fails(self):
+        vectors = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+        EmbeddingStore(str(self.store_dir)).save(vectors, self.chunks, "TEST_ONLY-model")
+        retriever = EmbeddingRetriever(str(self.store_dir))
+
+        with patch("builtins.__import__", side_effect=OSError("blocked test runtime")):
+            with self.assertRaises(SemanticSearchUnavailableError):
+                retriever._encode_query("patent")
+
+        self.assertFalse(retriever.semantic_search_available)
+        with self.assertRaises(SemanticSearchUnavailableError):
+            retriever._encode_query("patent")
+
+    def test_explicit_semantic_disable_skips_embedding_store(self):
+        with patch.dict("os.environ", {"RAG_SEMANTIC_DISABLED": "true"}):
+            retriever = EmbeddingRetriever(str(self.store_dir))
+
+            self.assertFalse(retriever.semantic_search_available)
+            with self.assertRaises(SemanticSearchUnavailableError):
+                retriever.search("patent")
 
     def test_excludes_toc_only_chunks_from_results(self):
         toc_chunk = dict(self.chunks[0])

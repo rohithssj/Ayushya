@@ -20,6 +20,7 @@ from src.features.product_analysis.domain.product_request import (
     ProductAnalysisRequest,
     validate_product_request,
 )
+from src.features.rag.infrastructure.openrouter_provider import LLMAuthError
 
 # Helper to build a minimal valid request dict
 def _minimal_raw():
@@ -81,8 +82,14 @@ class TestProductAnalysisUseCase(unittest.TestCase):
         self.uc._query_builder.build_queries.return_value = [q1, q2]
         # Retrieval returns two chunks per query
         self.mock_retrieval_uc.execute.side_effect = [
-            {"results": [{"chunk_id": "c1", "text": "text1", "citation": {"citation_id": "cit1"}}]},
-            {"results": [{"chunk_id": "c2", "text": "text2", "citation": {"citation_id": "cit2"}}]},
+            {
+                "results": [{"chunk_id": "c1", "text": "text1", "citation": {"citation_id": "cit1"}}],
+                "retrieval_method": "lexical_fallback",
+            },
+            {
+                "results": [{"chunk_id": "c2", "text": "text2", "citation": {"citation_id": "cit2"}}],
+                "retrieval_method": "lexical_fallback",
+            },
         ]
         # Mock evidence evaluator (combined)
         with patch('src.features.rag.domain.evidence_evaluator.EvidenceEvaluator.evaluate') as mock_eval:
@@ -103,7 +110,8 @@ class TestProductAnalysisUseCase(unittest.TestCase):
                 '"preliminary_assessment": "Evidence-backed preliminary assessment.", '
                 '"evidence_strength": "strong", "supporting_citation_ids": ["cit1"]}}'
             )
-            result = self.uc.execute(request)
+            progress_callback = MagicMock()
+            result = self.uc.execute(request, progress_callback=progress_callback)
         # Verify top‑level keys
         expected_keys = {
             "analysis_id",
@@ -123,6 +131,7 @@ class TestProductAnalysisUseCase(unittest.TestCase):
         }
         self.assertTrue(expected_keys.issubset(set(result.keys())))
         self.assertFalse(result["abstained"])
+        self.assertEqual(result["retrieval_method"], "lexical_fallback")
         self.assertEqual(
             result["grounded_summary"],
             "Grounded summary answer supported by supplied evidence.",
@@ -132,6 +141,67 @@ class TestProductAnalysisUseCase(unittest.TestCase):
         self.assertLessEqual(len(result["citations"]), _LLM_EVIDENCE_CAP)
         # Evidence in API response includes both chunks
         self.assertEqual(len(result["evidence"]["selected"]), 2)
+        progress_callback.assert_called_once()
+        self.mock_llm.complete.assert_called_once()
+
+    def test_llm_auth_failure_returns_abstention_with_retrieved_evidence(self):
+        request = validate_product_request(_minimal_raw())
+        dimension = MagicMock()
+        dimension.legal_domain = "ayurveda-aahar"
+        dimension.label = "Ayurveda"
+        self.uc._domain_router.route.return_value = [dimension]
+        query = MagicMock()
+        query.query_text = "relevant regulations"
+        query.legal_domain = "ayurveda-aahar"
+        query.dimension = "Ayurveda"
+        self.uc._query_builder.build_queries.return_value = [query]
+        selected_evidence = {
+            "chunk_id": "c1",
+            "text": "Retrieved statutory text.",
+            "citation": {
+                "citation_id": "cit1",
+                "title": "Fixture statutory source",
+                "section": "TEST_ONLY Section 1",
+            },
+        }
+        self.mock_retrieval_uc.execute.return_value = {
+            "results": [selected_evidence],
+            "retrieval_method": "hybrid_rrf",
+        }
+        self.uc._evidence_selector.execute.return_value = {
+            "evidence": {"selected": [selected_evidence], "count": 1}
+        }
+        self.mock_llm.complete.side_effect = LLMAuthError(
+            "OpenRouter authentication failed."
+        )
+
+        with patch(
+            "src.features.rag.domain.evidence_evaluator.EvidenceEvaluator.evaluate"
+        ) as mock_eval:
+            mock_eval.return_value = {
+                "strength": "moderate",
+                "abstention_recommended": False,
+                "requires_human_review": False,
+                "reasons": [],
+            }
+            progress_callback = MagicMock()
+            result = self.uc.execute(request, progress_callback=progress_callback)
+
+        self.assertTrue(result["abstained"])
+        self.assertNotIn("error", result)
+        self.assertIn("rejected its configured credentials", result["abstention_reason"])
+        self.assertIn("Retrieved statutory text.", result["grounded_summary"])
+        self.assertIn("TEST_ONLY Section 1 [cit1]", result["grounded_summary"])
+        self.assertEqual(result["citations"], ["cit1"])
+        self.assertEqual(result["evidence_strength"], "moderate")
+        self.assertEqual(result["evidence"]["selected"], [selected_evidence])
+        self.assertTrue(result["evidence_assessment"]["abstention_recommended"])
+        self.assertTrue(result["requires_human_review"])
+        progress_callback.assert_called_once()
+        fallback_result = progress_callback.call_args.args[0]
+        self.assertTrue(fallback_result["abstained"])
+        self.assertIn("Retrieved statutory text.", fallback_result["grounded_summary"])
+        self.assertEqual(fallback_result["evidence"]["count"], 1)
         self.mock_llm.complete.assert_called_once()
 
 if __name__ == "__main__":

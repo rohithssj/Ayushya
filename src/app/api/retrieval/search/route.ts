@@ -302,7 +302,9 @@ export async function POST(request: Request) {
       query,
       jurisdiction,
       domain,
-      retrieval_method: 'hybrid_rrf',
+      retrieval_method: pythonResult.retrieval_method === 'lexical_fallback'
+        ? 'lexical_fallback'
+        : 'hybrid_rrf',
       top_k,
       result_count: results.length,
       evidence_strength: evidenceStrength,

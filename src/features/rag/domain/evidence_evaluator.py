@@ -59,6 +59,11 @@ class EvidenceEvaluator:
             else:
                 filter_mismatches += 1
 
+        if any(item.get("retrieval_method") == "lexical_fallback" for item in item_dicts):
+            reasons.append(
+                "Semantic search was unavailable; evidence strength is based on lexical matching and citation metadata."
+            )
+
         # Check for explicit country/out-of-corpus domain intent
         unsupported_countries = {"us", "usa", "united states", "uk", "united kingdom", "germany", "japan", "australia", "canada", "norway", "railway", "train", "tatkal"}
         search_text = f"{query} {kwargs.get('original_query', '')}".lower()
@@ -120,13 +125,18 @@ class EvidenceEvaluator:
         # 4. Lexical + Semantic Agreement
         lex_rank = int(top_item.get("lexical_rank", 999))
         sem_rank = int(top_item.get("semantic_rank", 999))
-        matched_terms = top_item.get("matched_terms", [])
-        has_dual_match = (lex_rank <= 20 and sem_rank <= 20) or bool(matched_terms)
+        has_lexical_match = lex_rank <= 20
+        has_semantic_match = sem_rank <= 20
+        has_dual_match = has_lexical_match and has_semantic_match
 
         if has_dual_match:
             reasons.append("Top result demonstrates both lexical and semantic match agreement.")
+        elif has_lexical_match:
+            reasons.append("Top result demonstrates a lexical match without semantic agreement.")
+        elif has_semantic_match:
+            reasons.append("Top result demonstrates a semantic match without lexical agreement.")
         else:
-            reasons.append("Top result lacks dual lexical and semantic match agreement.")
+            reasons.append("Top result lacks lexical and semantic match agreement.")
 
         # 5. Citation metadata completeness
         has_title = bool(top_item.get("title") or top_item.get("document_id"))
