@@ -3,6 +3,8 @@ from unittest.mock import MagicMock
 from src.features.rag.domain.hybrid_retrieval import HybridRetrievalResult
 from src.features.rag.domain.retrieval import RetrievalResult
 from src.features.rag.domain.embedding_retrieval import EmbeddingRetrievalResult
+from src.features.rag.domain.evidence_evaluator import EvidenceEvaluator
+from src.features.rag.infrastructure.embedding_retriever import SemanticSearchUnavailableError
 from src.features.rag.infrastructure.hybrid_retriever import HybridRetriever
 
 class TestHybridRetrieval(unittest.TestCase):
@@ -71,6 +73,45 @@ class TestHybridRetrieval(unittest.TestCase):
 
         self.assertEqual(results[0].chunk["chunk_id"], "lexical")
         self.assertEqual(results[0].chunk["section"], "Section 3")
+
+    def test_falls_back_to_lexical_results_when_semantic_runtime_is_unavailable(self):
+        chunk = {
+            "chunk_id": "fallback",
+            "title": "TEST_ONLY Patents Act",
+            "section": "Section 3",
+            "jurisdiction": "India",
+            "domain": "patents",
+            "text": "A patent shall not be granted for traditional knowledge already known to the public.",
+        }
+        self.lexical_mock.search.return_value = [
+            RetrievalResult(chunk, 0.8, 0.6, ("patent", "traditional")),
+        ]
+        self.embedding_mock.search.side_effect = SemanticSearchUnavailableError(
+            "TEST_ONLY unavailable runtime"
+        )
+
+        results = self.retriever.search(
+            "patent traditional knowledge",
+            jurisdiction="India",
+            domain="patents",
+        )
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].retrieval_method, "lexical_fallback")
+        self.assertGreater(results[0].hybrid_score, 0)
+
+        assessment = EvidenceEvaluator.evaluate(
+            results=results,
+            query="patent traditional knowledge",
+            jurisdiction="India",
+            domain="patents",
+        )
+        self.assertTrue(
+            any("Semantic search was unavailable" in reason for reason in assessment["reasons"])
+        )
+        self.assertFalse(
+            any("both lexical and semantic" in reason for reason in assessment["reasons"])
+        )
 
     def test_forwards_filters_and_preserves_chunk_metadata(self):
         chunk = {

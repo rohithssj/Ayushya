@@ -184,6 +184,7 @@ export default function AnalysisResultsDashboard() {
   const evidenceStrength = analysisData?.evidence_strength || "insufficient";
   const abstained = analysisData?.abstained ?? false;
   const requiresHumanReview = analysisData?.requires_human_review ?? true;
+  const usesLexicalFallback = analysisData?.retrieval_method === "lexical_fallback";
 
   // Use grounded_summary first, fall back to answer for backward compat
   const groundedAnswer = analysisData?.grounded_summary ?? analysisData?.answer;
@@ -360,6 +361,15 @@ export default function AnalysisResultsDashboard() {
             >
               Get Review
             </Link>
+          </div>
+        )}
+
+        {usesLexicalFallback && (
+          <div
+            role="status"
+            className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/40 text-xs text-amber-200"
+          >
+            Semantic search is unavailable in this runtime. This preliminary analysis uses keyword-based evidence retrieval only; review the cited sources and consider professional verification.
           </div>
         )}
 
@@ -582,10 +592,16 @@ export default function AnalysisResultsDashboard() {
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-bold text-[#F3E5AB] uppercase tracking-wider font-mono flex items-center gap-2">
                   <Scale className="w-4 h-4 text-[#10B981]" />
-                  <span>Executive Statutory & Intelligence Summary</span>
+                  <span>
+                    {abstained && groundedAnswer
+                      ? "Retrieved Source Excerpts"
+                      : "Executive Statutory & Intelligence Summary"}
+                  </span>
                 </h3>
                 <span className="text-[10px] text-[#A3B3A9] font-mono border border-[#D4AF37]/30 px-2.5 py-0.5 rounded-full bg-[#0D1611]">
-                  Evidence-Grounded · Preliminary
+                  {abstained && groundedAnswer
+                    ? "Source-backed · Not a legal conclusion"
+                    : "Evidence-Grounded · Preliminary"}
                 </span>
               </div>
               <div className="text-sm text-[#F4F8F5] leading-relaxed whitespace-pre-wrap font-sans">
@@ -593,7 +609,7 @@ export default function AnalysisResultsDashboard() {
                   groundedAnswer
                 ) : abstained ? (
                   <p className="text-[#A3B3A9] italic">
-                    AYUSHYA abstained from generating a legal conclusion because retrieved evidence is insufficient for binding claims. Please consult the &ldquo;Sources &amp; Citations&rdquo; tab or request human review.
+                    No grounded legal conclusion was generated. Review the notice above and the retrieved sources, or request human review.
                   </p>
                 ) : (
                   <p className="text-[#A3B3A9]">

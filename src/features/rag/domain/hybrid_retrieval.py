@@ -10,6 +10,7 @@ class HybridRetrievalResult:
     lexical_rank: int
     semantic_rank: int
     matched_terms: Tuple[str, ...]
+    retrieval_method: str = "hybrid_rrf"
 
     def to_dict(self) -> Dict[str, Any]:
         result = dict(self.chunk)
@@ -17,4 +18,5 @@ class HybridRetrievalResult:
         result["lexical_rank"] = self.lexical_rank
         result["semantic_rank"] = self.semantic_rank
         result["matched_terms"] = list(self.matched_terms)
+        result["retrieval_method"] = self.retrieval_method
         return result

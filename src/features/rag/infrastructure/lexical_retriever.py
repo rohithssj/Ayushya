@@ -3,13 +3,16 @@ import math
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from src.features.rag.domain.retrieval import RetrievalResult
 from src.features.rag.domain.chunk_quality import is_retrievable_chunk
 
 
-_LEXICAL_CACHE: Dict[Path, tuple[List[Dict[str, Any]], Dict[str, int]]] = {}
+_LEXICAL_CACHE: Dict[
+    Path,
+    tuple[List[Dict[str, Any]], Counter[str], List[Counter[str]]],
+] = {}
 
 
 class LexicalRetriever:
@@ -31,13 +34,31 @@ class LexicalRetriever:
         resolved_path = self.processed_dir.resolve()
         if chunks is not None:
             self.chunks = chunks
-            self.document_frequency = self._build_document_frequency(self.chunks)
+            self.document_frequency, self._chunk_token_counts = (
+                self._build_chunk_statistics(self.chunks)
+            )
         elif resolved_path in _LEXICAL_CACHE:
-            self.chunks, self.document_frequency = _LEXICAL_CACHE[resolved_path]
+            (
+                self.chunks,
+                self.document_frequency,
+                self._chunk_token_counts,
+            ) = _LEXICAL_CACHE[resolved_path]
         else:
             self.chunks = self._load_chunks()
-            self.document_frequency = self._build_document_frequency(self.chunks)
-            _LEXICAL_CACHE[resolved_path] = (self.chunks, self.document_frequency)
+            self.document_frequency, self._chunk_token_counts = (
+                self._build_chunk_statistics(self.chunks)
+            )
+            _LEXICAL_CACHE[resolved_path] = (
+                self.chunks,
+                self.document_frequency,
+                self._chunk_token_counts,
+            )
+        self._chunk_norms: List[float] = []
+        self._chunk_terms: List[Set[str]] = []
+        self._chunk_field_terms: List[Tuple[Set[str], Set[str], Set[str]]] = []
+        self._chunk_retrievable: List[bool] = []
+        self._term_postings: Dict[str, List[Tuple[int, float]]] = {}
+        self._build_search_index()
 
     def search(
         self,
@@ -53,22 +74,44 @@ class LexicalRetriever:
 
         query_terms = self._terms(query)
         query_vector = self._tfidf_vector(query_terms)
+        query_norm = math.sqrt(sum(value * value for value in query_vector.values()))
+        if not query_norm:
+            return []
+
+        dot_products: Dict[int, float] = {}
+        for term, query_weight in query_vector.items():
+            for chunk_index, chunk_weight in self._term_postings.get(term, []):
+                dot_products[chunk_index] = (
+                    dot_products.get(chunk_index, 0.0) + query_weight * chunk_weight
+                )
+
         results: List[RetrievalResult] = []
-        for chunk in self.chunks:
-            if not is_retrievable_chunk(chunk):
+        query_term_set = set(query_terms)
+        for chunk_index, dot_product in dot_products.items():
+            chunk = self.chunks[chunk_index]
+            if not self._chunk_retrievable[chunk_index]:
                 continue
             if jurisdiction and chunk.get("jurisdiction", "").lower() != jurisdiction.lower():
                 continue
             if domain and chunk.get("domain", "").lower() != domain.lower():
                 continue
 
-            searchable_text = self._searchable_text(chunk)
-            chunk_terms = self._terms(searchable_text)
-            similarity = self._cosine(query_vector, self._tfidf_vector(chunk_terms))
-            score = similarity + self._field_match_boost(query_terms, chunk)
+            chunk_norm = self._chunk_norms[chunk_index]
+            if not chunk_norm:
+                continue
+            similarity = dot_product / (query_norm * chunk_norm)
+            title_terms, section_terms, domain_terms = self._chunk_field_terms[chunk_index]
+            field_boost = (
+                0.08 * len(query_term_set.intersection(title_terms))
+                + 0.12 * len(query_term_set.intersection(section_terms))
+                + 0.05 * len(query_term_set.intersection(domain_terms))
+            )
+            score = similarity + field_boost
             if score <= 0:
                 continue
-            matched_terms = tuple(sorted(set(query_terms).intersection(chunk_terms)))
+            matched_terms = tuple(
+                sorted(set(query_vector).intersection(self._chunk_terms[chunk_index]))
+            )
             results.append(
                 RetrievalResult(
                     chunk=chunk,
@@ -80,6 +123,27 @@ class LexicalRetriever:
 
         results.sort(key=lambda result: (-result.score, result.chunk.get("chunk_id", "")))
         return results[:top_k]
+
+    def _build_search_index(self) -> None:
+        for chunk_index, counts in enumerate(self._chunk_token_counts):
+            chunk = self.chunks[chunk_index]
+            vector = self._tfidf_vector(counts)
+            norm = math.sqrt(sum(value * value for value in vector.values()))
+            self._chunk_norms.append(norm)
+            self._chunk_terms.append(set(vector))
+            self._chunk_retrievable.append(is_retrievable_chunk(chunk))
+            self._chunk_field_terms.append(
+                (
+                    set(self._terms(str(chunk.get("title", "")))),
+                    set(self._terms(" ".join(
+                        str(chunk.get(field, ""))
+                        for field in ("section", "section_title", "subsection")
+                    ))),
+                    set(self._terms(str(chunk.get("domain", "")))),
+                )
+            )
+            for term, weight in vector.items():
+                self._term_postings.setdefault(term, []).append((chunk_index, weight))
 
     def _load_chunks(self) -> List[Dict[str, Any]]:
         if not self.processed_dir.exists():
@@ -95,14 +159,20 @@ class LexicalRetriever:
             raise ValueError(f"No processed chunks found in: {self.processed_dir}")
         return chunks
 
-    def _build_document_frequency(self, chunks: Iterable[Dict[str, Any]]) -> Counter[str]:
+    def _build_chunk_statistics(
+        self,
+        chunks: Iterable[Dict[str, Any]],
+    ) -> Tuple[Counter[str], List[Counter[str]]]:
         frequency: Counter[str] = Counter()
+        token_counts: List[Counter[str]] = []
         for chunk in chunks:
-            frequency.update(set(self._terms(self._searchable_text(chunk))))
-        return frequency
+            counts = Counter(self._terms(self._searchable_text(chunk)))
+            token_counts.append(counts)
+            frequency.update(counts.keys())
+        return frequency, token_counts
 
-    def _tfidf_vector(self, terms: Iterable[str]) -> Dict[str, float]:
-        counts = Counter(terms)
+    def _tfidf_vector(self, terms: Iterable[str] | Counter[str]) -> Dict[str, float]:
+        counts = terms if isinstance(terms, Counter) else Counter(terms)
         document_count = max(len(self.chunks), 1)
         return {
             term: count * math.log((document_count + 1) / (self.document_frequency.get(term, 0) + 1))

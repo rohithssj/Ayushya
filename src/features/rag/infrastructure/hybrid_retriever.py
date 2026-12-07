@@ -1,9 +1,15 @@
+import logging
 import re
 from typing import Any, Dict, List, Optional, Set
 
 from src.features.rag.domain.hybrid_retrieval import HybridRetrievalResult
-from src.features.rag.infrastructure.embedding_retriever import EmbeddingRetriever
+from src.features.rag.infrastructure.embedding_retriever import (
+    EmbeddingRetriever,
+    SemanticSearchUnavailableError,
+)
 from src.features.rag.infrastructure.lexical_retriever import LexicalRetriever
+
+logger = logging.getLogger(__name__)
 
 
 class HybridRetriever:
@@ -31,9 +37,17 @@ class HybridRetriever:
         lexical_results = self.lexical.search(
             query=query, top_k=pool_size, jurisdiction=jurisdiction, domain=domain
         )
-        embedding_results = self.embedding.search(
-            query=query, top_k=pool_size, jurisdiction=jurisdiction, domain=domain
-        )
+        semantic_search_available = True
+        try:
+            embedding_results = self.embedding.search(
+                query=query, top_k=pool_size, jurisdiction=jurisdiction, domain=domain
+            )
+        except SemanticSearchUnavailableError:
+            logger.warning(
+                "Semantic search is unavailable; using lexical retrieval for this query."
+            )
+            embedding_results = []
+            semantic_search_available = False
 
         # Build rank maps
         lexical_ranks = {
@@ -74,9 +88,12 @@ class HybridRetriever:
                 if lexical_score
                 else 0.0
             )
-            rrf_score = (lexical_weight / (self.rrf_k + lex_rank)) + (
+            semantic_score = (
                 1.0 / (self.rrf_k + emb_rank)
+                if semantic_search_available
+                else 0.0
             )
+            rrf_score = (lexical_weight / (self.rrf_k + lex_rank)) + semantic_score
             
             # Apply penalties/boosts based on text quality and domain match
             multiplier = self._text_quality_multiplier(chunk)
@@ -100,6 +117,9 @@ class HybridRetriever:
                     lexical_rank=lex_rank,
                     semantic_rank=emb_rank,
                     matched_terms=matched_terms,
+                    retrieval_method=(
+                        "hybrid_rrf" if semantic_search_available else "lexical_fallback"
+                    ),
                 )
             )
 

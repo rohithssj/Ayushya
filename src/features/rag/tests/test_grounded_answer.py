@@ -305,7 +305,8 @@ class TestEmptyModelResponse(unittest.TestCase):
         ev = _make_selected_evidence()
         output = _make_retrieval_output([ev], _strong_assessment())
         result = _run_use_case(output, llm_error=LLMResponseError("Empty response."))
-        self.assertEqual(result.get("error"), "llm_provider_error")
+        self.assertTrue(result["abstained"])
+        self.assertNotIn("error", result)
         self.assertIsNone(result["answer"])
 
 
@@ -317,10 +318,11 @@ class TestProviderErrors(unittest.TestCase):
         ev = _make_selected_evidence()
         output = _make_retrieval_output([ev], _strong_assessment())
         result = _run_use_case(output, llm_error=exc)
-        self.assertEqual(result.get("error"), "llm_provider_error")
+        self.assertNotIn("error", result)
         self.assertIsNone(result["answer"])
-        self.assertFalse(result["abstained"])
+        self.assertTrue(result["abstained"])
         self.assertTrue(result["requires_human_review"])
+        self.assertEqual(len(result["evidence"]["selected"]), 1)
 
     def test_rate_limit_error(self):
         self._test_error(LLMRateLimitError("Rate limited."))
@@ -357,7 +359,8 @@ class TestMalformedResponse(unittest.TestCase):
         ev = _make_selected_evidence()
         output = _make_retrieval_output([ev], _strong_assessment())
         result = _run_use_case(output, llm_error=LLMResponseError("Malformed JSON."))
-        self.assertEqual(result.get("error"), "llm_provider_error")
+        self.assertTrue(result["abstained"])
+        self.assertNotIn("error", result)
 
 
 # ===========================================================================

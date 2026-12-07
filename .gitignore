@@ -33,6 +33,7 @@ htmlcov/
 Thumbs.db
 .idea/
 .vscode/
+.sf/
 *.swp
 *.swo
 

@@ -30,6 +30,8 @@ from src.features.rag.domain.grounded_answer import (
 from src.features.rag.infrastructure.openrouter_provider import (
     OpenRouterProvider,
     LLMProviderError,
+    LLMAuthError,
+    LLMConfigError,
 )
 
 
@@ -179,23 +181,41 @@ class GroundedAnswerUseCase:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 max_tokens=800,
-                timeout_seconds=15,
+                timeout_seconds=2,
             )
         except LLMProviderError as e:
-            # Return a stable application-level error; never leak provider details
+            if isinstance(e, LLMAuthError):
+                abstention_reason = (
+                    "The language-model provider rejected its configured credentials. "
+                    "No legal answer was generated. Verify OPENROUTER_API_KEY before retrying."
+                )
+            elif isinstance(e, LLMConfigError):
+                abstention_reason = (
+                    "Grounded AI synthesis is not configured. No legal answer was generated; "
+                    "configure OPENROUTER_API_KEY before retrying."
+                )
+            else:
+                abstention_reason = (
+                    "Grounded AI synthesis is currently unavailable. No legal answer was generated; "
+                    "please retry or request human review."
+                )
+            provider_assessment = {
+                **assessment,
+                "abstention_recommended": True,
+                "requires_human_review": True,
+                "reasons": [*assessment.get("reasons", []), abstention_reason],
+            }
             return {
                 "request_id": request_id,
                 "query": query,
                 "answer": None,
-                "abstained": False,
-                "abstention_reason": None,
+                "abstained": True,
+                "abstention_reason": abstention_reason,
                 "evidence_strength": strength,
                 "requires_human_review": True,
                 "citations": [],
                 "evidence": retrieval_output.get("evidence", {"selected": [], "count": 0}),
-                "evidence_assessment": assessment,
-                "error": "llm_provider_error",
-                "error_message": str(e),
+                "evidence_assessment": provider_assessment,
                 "language": user_lang,
             }
 

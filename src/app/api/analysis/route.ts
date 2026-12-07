@@ -41,6 +41,154 @@ function createErrorResponse(
   );
 }
 
+function createTimedOutAnalysis(
+  analysisId: string,
+  productName: string,
+  category: string,
+  form: string,
+  description: string,
+  ingredients: IngredientInput[],
+  jurisdiction: Jurisdiction,
+  reason: string,
+): AnalysisApiResponse {
+  return {
+    id: analysisId,
+    productName,
+    category,
+    form,
+    description,
+    ingredients,
+    jurisdiction,
+    query: `Product formulation analysis for "${productName}" (${category}, ${form}) in ${jurisdiction} jurisdiction.`,
+    answer: null,
+    abstained: true,
+    abstention_reason: reason,
+    evidence_strength: 'insufficient',
+    requires_human_review: true,
+    citations: [],
+    evidence: { selected: [], count: 0 },
+    evidence_assessment: {
+      strength: 'insufficient',
+      abstention_recommended: true,
+      requires_human_review: true,
+      reasons: [reason],
+    },
+    createdAt: new Date().toISOString(),
+    grounded_summary: null,
+    analysis_id: analysisId,
+    domains_queried: [],
+    query_count: 0,
+  };
+}
+
+function parsePythonOutput(stdout: string): {
+  result?: Record<string, unknown>;
+  evidenceFallback?: Record<string, unknown>;
+} {
+  let result: Record<string, unknown> | undefined;
+  let evidenceFallback: Record<string, unknown> | undefined;
+
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      continue;
+    }
+
+    const message = parsed as Record<string, unknown>;
+    const payload = message.result;
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+      if (!('event' in message)) result = message;
+      continue;
+    }
+
+    const payloadRecord = payload as Record<string, unknown>;
+    if (message.event === 'evidence_fallback') {
+      evidenceFallback = payloadRecord;
+    } else if (message.event === 'result') {
+      result = payloadRecord;
+    } else if (!('event' in message)) {
+      result = message;
+    }
+  }
+
+  return {
+    result: result || evidenceFallback,
+    evidenceFallback,
+  };
+}
+
+function mapPythonAnalysisResult(
+  pythonResult: Record<string, unknown>,
+  analysisId: string,
+  productName: string,
+  category: string,
+  form: string,
+  description: string,
+  ingredients: IngredientInput[],
+  jurisdiction: Jurisdiction,
+): AnalysisApiResponse {
+  const evidenceStrength = (pythonResult.evidence_strength as string) || 'insufficient';
+  const abstained = Boolean(pythonResult.abstained);
+  const groundedSummary = (pythonResult.grounded_summary as string | null) ?? null;
+
+  return {
+    id: analysisId,
+    productName,
+    category,
+    form,
+    description,
+    ingredients,
+    jurisdiction,
+    query: `Product formulation analysis for "${productName}" (${category}, ${form}) in ${jurisdiction} jurisdiction.`,
+    answer: groundedSummary,
+    abstained,
+    abstention_reason: (pythonResult.abstention_reason as string | null) ?? null,
+    evidence_strength: evidenceStrength as AnalysisApiResponse['evidence_strength'],
+    requires_human_review: Boolean(pythonResult.requires_human_review),
+    citations: Array.isArray(pythonResult.citations) ? (pythonResult.citations as string[]) : [],
+    evidence: (pythonResult.evidence as AnalysisApiResponse['evidence']) || { selected: [], count: 0 },
+    evidence_assessment: (pythonResult.evidence_assessment as AnalysisApiResponse['evidence_assessment']) || {
+      strength: evidenceStrength,
+      abstention_recommended: abstained,
+      requires_human_review: Boolean(pythonResult.requires_human_review),
+      reasons: [],
+    },
+    retrieval_method: pythonResult.retrieval_method === 'lexical_fallback'
+      ? 'lexical_fallback'
+      : 'hybrid_rrf',
+    createdAt: new Date().toISOString(),
+    grounded_summary: groundedSummary,
+    analysis_id: (pythonResult.analysis_id as string) || analysisId,
+    domains_queried: Array.isArray(pythonResult.domains_queried)
+      ? (pythonResult.domains_queried as string[])
+      : [],
+    query_count: typeof pythonResult.query_count === 'number' ? pythonResult.query_count : 0,
+    ...(pythonResult.classification
+      ? { classification: pythonResult.classification as ClassificationAssessment }
+      : {}),
+    ...(Array.isArray(pythonResult.ip_assessment) && {
+      ip_assessment: pythonResult.ip_assessment as IPAssessmentItem[],
+    }),
+    ...(Array.isArray(pythonResult.regulatory_assessment) && {
+      regulatory_assessment: pythonResult.regulatory_assessment as RegulatoryAssessmentItem[],
+    }),
+    ...(pythonResult.tk_biodiversity
+      ? { tk_biodiversity: pythonResult.tk_biodiversity as TKBiodiversityAssessment }
+      : {}),
+    ...(Array.isArray(pythonResult.compliance_checklist) && {
+      compliance_checklist: pythonResult.compliance_checklist as ComplianceItem[],
+    }),
+  };
+}
+
 export async function POST(request: Request) {
   // ── Parse body ──
   let body: unknown;
@@ -151,13 +299,6 @@ export async function POST(request: Request) {
   }
 
   const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) {
-    return createErrorResponse(
-      'LLM_UNAVAILABLE',
-      'LLM service is not configured. OPENROUTER_API_KEY is missing.',
-      503
-    );
-  }
 
   // ── Build structured payload for product_analysis_api.py ──
   const payload: Record<string, unknown> = {
@@ -189,18 +330,19 @@ export async function POST(request: Request) {
   try {
     const { stdout } = await execFileAsync(pythonPath, args, {
       cwd: baseDir,
-      timeout: 120000, // 2 minutes finite upper bound (accommodates cold start + retrieval + primary/fallback LLM)
+      timeout: 9000,
       maxBuffer: 10 * 1024 * 1024, // 10MB explicit maxBuffer to prevent I/O truncation
-      shell: true,
       windowsHide: true,
       env: {
         ...process.env,
         PYTHONIOENCODING: 'utf-8',
         PRODUCT_PAYLOAD: JSON.stringify(payload),
-        OPENROUTER_API_KEY: apiKey,
+        OPENROUTER_API_KEY: apiKey || '',
+        RAG_SEMANTIC_DISABLED: 'true',
+        PRODUCT_PROGRESS_EVENTS: 'true',
         LLM_MODEL: process.env.LLM_MODEL || 'mistralai/mistral-small-24b-instruct-2501',
-        LLM_FALLBACK_MODELS: process.env.LLM_FALLBACK_MODELS || 'meta-llama/llama-3.3-70b-instruct,nvidia/nemotron-3-super-120b-a12b',
-        LLM_TIMEOUT_SECONDS: process.env.LLM_TIMEOUT_SECONDS || '25',
+        LLM_FALLBACK_MODELS: '',
+        LLM_TIMEOUT_SECONDS: '2',
       },
     });
 
@@ -208,83 +350,63 @@ export async function POST(request: Request) {
       return createErrorResponse('LLM_UNAVAILABLE', 'Analysis service returned empty output.', 503);
     }
 
-    let pythonResult: Record<string, unknown>;
-    try {
-      pythonResult = JSON.parse(stdout);
-    } catch {
+    const parsedOutput = parsePythonOutput(stdout);
+    if (!parsedOutput.result) {
       console.error('[ProductAnalysisAPI] Failed to parse JSON output from python bridge.');
       return createErrorResponse('ANALYSIS_FAILED', 'Analysis service returned malformed output.', 500);
     }
-
-    // ── Map Python result to extended AnalysisApiResponse ──
-    const evidenceStrength = (pythonResult.evidence_strength as string) || 'insufficient';
-    const abstained = Boolean(pythonResult.abstained);
-    const groundedSummary = (pythonResult.grounded_summary as string | null) ?? null;
-
-    // For backward compatibility 'answer' = grounded_summary
-    const answer = groundedSummary;
-
-    const responsePayload: AnalysisApiResponse = {
-      id: analysisId,
+    const responsePayload = mapPythonAnalysisResult(
+      parsedOutput.result,
+      analysisId,
       productName,
       category,
       form,
       description,
       ingredients,
       jurisdiction,
-      // Human-readable summary query (not the LLM query — targeted queries were used internally)
-      query: `Product formulation analysis for "${productName}" (${category}, ${form}) in ${jurisdiction} jurisdiction.`,
-      answer,
-      abstained,
-      abstention_reason: (pythonResult.abstention_reason as string | null) ?? null,
-      evidence_strength: evidenceStrength as AnalysisApiResponse['evidence_strength'],
-      requires_human_review: Boolean(pythonResult.requires_human_review),
-      citations: Array.isArray(pythonResult.citations) ? (pythonResult.citations as string[]) : [],
-      evidence: (pythonResult.evidence as AnalysisApiResponse['evidence']) || { selected: [], count: 0 },
-      evidence_assessment: (pythonResult.evidence_assessment as AnalysisApiResponse['evidence_assessment']) || {
-        strength: evidenceStrength,
-        abstention_recommended: abstained,
-        requires_human_review: Boolean(pythonResult.requires_human_review),
-        reasons: [],
-      },
-      createdAt: new Date().toISOString(),
-      // ── Structured analysis fields ──
-      grounded_summary: groundedSummary,
-      analysis_id: (pythonResult.analysis_id as string) || analysisId,
-      domains_queried: Array.isArray(pythonResult.domains_queried)
-        ? (pythonResult.domains_queried as string[])
-        : [],
-      query_count: typeof pythonResult.query_count === 'number' ? pythonResult.query_count : 0,
-      ...(pythonResult.classification
-        ? { classification: pythonResult.classification as ClassificationAssessment }
-        : {}),
-      ...(Array.isArray(pythonResult.ip_assessment) && {
-        ip_assessment: pythonResult.ip_assessment as IPAssessmentItem[],
-      }),
-      ...(Array.isArray(pythonResult.regulatory_assessment) && {
-        regulatory_assessment: pythonResult.regulatory_assessment as RegulatoryAssessmentItem[],
-      }),
-      ...(pythonResult.tk_biodiversity
-        ? { tk_biodiversity: pythonResult.tk_biodiversity as TKBiodiversityAssessment }
-        : {}),
-      ...(Array.isArray(pythonResult.compliance_checklist) && {
-        compliance_checklist: pythonResult.compliance_checklist as ComplianceItem[],
-      }),
-      ...(pythonResult.error === 'llm_provider_error' && {
-        error: 'llm_provider_error' as const,
-        error_message: pythonResult.error_message as string,
-      }),
-    };
-
+    );
     return NextResponse.json(responsePayload, { status: 200 });
   } catch (err: unknown) {
-    const errObj = err as { code?: string; killed?: boolean; signal?: string; message?: string };
+    const errObj = err as {
+      code?: string;
+      killed?: boolean;
+      signal?: string;
+      message?: string;
+      stdout?: string;
+    };
     console.error(`[ProductAnalysisAPI] Subprocess error [code=${errObj.code || 'UNKNOWN'}, killed=${Boolean(errObj.killed)}, signal=${errObj.signal || 'NONE'}]`);
-    const message = err instanceof Error ? err.message : String(err);
-    return createErrorResponse(
-      'ANALYSIS_FAILED',
-      `Product analysis failed: ${message}`,
-      500
+    const partialOutput = parsePythonOutput(errObj.stdout || '');
+    if (partialOutput.evidenceFallback) {
+      return NextResponse.json(
+        mapPythonAnalysisResult(
+          partialOutput.evidenceFallback,
+          analysisId,
+          productName,
+          category,
+          form,
+          description,
+          ingredients,
+          jurisdiction,
+        ),
+        { status: 200 },
+      );
+    }
+
+    const reason = errObj.killed || errObj.code === 'ETIMEDOUT'
+      ? 'Product analysis exceeded its processing limit before source retrieval completed. No legal conclusions were generated; retry or request human review.'
+      : 'Product analysis could not retrieve source evidence. No legal conclusions were generated; please retry or request human review.';
+    return NextResponse.json(
+      createTimedOutAnalysis(
+        analysisId,
+        productName,
+        category,
+        form,
+        description,
+        ingredients,
+        jurisdiction,
+        reason,
+      ),
+      { status: 200 },
     );
   }
 }
